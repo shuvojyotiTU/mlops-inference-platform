@@ -1,0 +1,132 @@
+# Pipeline: lint -> test -> train (quality gate) -> build -> scan -> push -> GitOps promote.
+# Required CI/CD variables: ACR_LOGIN_SERVER, ACR_USERNAME, ACR_PASSWORD (or use OIDC),
+# GITOPS_PUSH_TOKEN (project access token, write_repository scope).
+stages: [quality, train, build, scan, publish, promote]
+
+variables:
+  IMAGE_NAME: churn-inference
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PYTHONPATH: src
+
+default:
+  image: python:3.12-slim
+  cache:
+    key: pip-$CI_COMMIT_REF_SLUG
+    paths: [.cache/pip]
+
+lint:
+  stage: quality
+  script:
+    - pip install -r requirements-dev.txt
+    - ruff check src tests
+    - ruff format --check src tests
+
+unit-tests:
+  stage: quality
+  script:
+    - pip install -r requirements-dev.txt
+    - pytest -q --junitxml=report.xml
+  artifacts:
+    when: always
+    reports:
+      junit: report.xml
+
+terraform-validate:
+  stage: quality
+  image:
+    name: hashicorp/terraform:1.9
+    entrypoint: [""]
+  script:
+    - cd infra/terraform
+    - terraform init -backend=false
+    - terraform fmt -check -recursive
+    - terraform validate
+  rules:
+    - changes: ["infra/**/*"]
+
+manifests-validate:
+  stage: quality
+  image:
+    name: registry.k8s.io/kustomize/kustomize:v5.4.3
+    entrypoint: [""]
+  script:
+    - kustomize build deploy/overlays/staging > /tmp/staging.yaml
+    - kustomize build deploy/overlays/prod > /tmp/prod.yaml
+  rules:
+    - changes: ["deploy/**/*"]
+
+train-model:
+  stage: train
+  script:
+    - pip install -r requirements.txt
+    # exits non-zero when ROC-AUC/F1 fall below the gate, which blocks the release
+    - python -m mlops.train --output model --version "$CI_COMMIT_SHORT_SHA" --min-auc 0.85 --min-f1 0.60
+  artifacts:
+    paths: [model/]
+    expire_in: 1 week
+
+build-image:
+  stage: build
+  image: docker:27
+  services: [docker:27-dind]
+  needs: [train-model]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker build -t "$IMAGE_NAME:$CI_COMMIT_SHORT_SHA" .
+    - docker save "$IMAGE_NAME:$CI_COMMIT_SHORT_SHA" -o image.tar
+  artifacts:
+    paths: [image.tar]
+    expire_in: 1 day
+
+trivy-scan:
+  stage: scan
+  image:
+    name: aquasec/trivy:0.57.0
+    entrypoint: [""]
+  needs: [build-image]
+  script:
+    - trivy image --input image.tar --severity HIGH,CRITICAL --exit-code 1 --ignore-unfixed
+
+push-image:
+  stage: publish
+  image: docker:27
+  services: [docker:27-dind]
+  needs: [trivy-scan, build-image]
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker load -i image.tar
+    - echo "$ACR_PASSWORD" | docker login "$ACR_LOGIN_SERVER" -u "$ACR_USERNAME" --password-stdin
+    - docker tag "$IMAGE_NAME:$CI_COMMIT_SHORT_SHA" "$ACR_LOGIN_SERVER/$IMAGE_NAME:$CI_COMMIT_SHORT_SHA"
+    - docker push "$ACR_LOGIN_SERVER/$IMAGE_NAME:$CI_COMMIT_SHORT_SHA"
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+.promote:
+  stage: promote
+  image: alpine:3.20
+  before_script:
+    - apk add --no-cache git sed
+  script:
+    - git config user.email "ci@mlops.local" && git config user.name "ci-bot"
+    - |
+      sed -i "s|newName: .*|newName: $ACR_LOGIN_SERVER/$IMAGE_NAME|; s|newTag: .*|newTag: \"$CI_COMMIT_SHORT_SHA\"|" \
+        deploy/overlays/$TARGET_ENV/kustomization.yaml
+    - git add deploy/overlays/$TARGET_ENV/kustomization.yaml
+    - git commit -m "deploy($TARGET_ENV): churn-inference $CI_COMMIT_SHORT_SHA [skip ci]"
+    - git push "https://oauth2:${GITOPS_PUSH_TOKEN}@${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" HEAD:$CI_DEFAULT_BRANCH
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+promote-staging:
+  extends: .promote
+  variables: {TARGET_ENV: staging}
+  needs: [push-image]
+
+promote-prod:
+  extends: .promote
+  variables: {TARGET_ENV: prod}
+  needs: [promote-staging]
+  when: manual
+  environment: production

@@ -1,0 +1,47 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: churn-inference
+  labels: {release: kube-prometheus-stack}
+spec:
+  groups:
+    - name: churn-inference.slo
+      rules:
+        - alert: InferenceHighLatency
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(inference_latency_seconds_bucket[5m]))) > 0.25
+          for: 10m
+          labels: {severity: warning}
+          annotations:
+            summary: "p95 inference latency above 250 ms for 10 minutes"
+        - alert: InferenceErrorRateHigh
+          expr: |
+            sum(rate(inference_requests_total{status!="ok"}[5m]))
+              / sum(rate(inference_requests_total[5m])) > 0.05
+          for: 10m
+          labels: {severity: critical}
+          annotations:
+            summary: "More than 5% of prediction requests are failing"
+        - alert: InferenceNoTraffic
+          expr: sum(rate(inference_requests_total[15m])) == 0
+          for: 30m
+          labels: {severity: info}
+          annotations:
+            summary: "No prediction traffic for 30 minutes"
+    - name: churn-inference.model
+      rules:
+        - alert: ModelFeatureDriftMajor
+          expr: max by (feature) (model_feature_psi) > 0.25
+          for: 15m
+          labels: {severity: warning}
+          annotations:
+            summary: "PSI above 0.25 for feature {{ $labels.feature }}: retrain candidate"
+        - alert: ModelPredictionSkew
+          expr: |
+            sum(rate(inference_predictions_total{label="1"}[1h]))
+              / sum(rate(inference_predictions_total[1h])) > 0.5
+          for: 1h
+          labels: {severity: warning}
+          annotations:
+            summary: "Over half of predictions are positive: possible upstream data issue"

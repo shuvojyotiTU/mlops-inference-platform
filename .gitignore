@@ -1,4 +1,13 @@
-
 *.tfstate
-
-*.tfstate.backup
+*.tfstate.*
+.terraform/
+*.tfvars
+!terraform.tfvars.example
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.venv/
+mlruns/
+model/
+*.egg-info/
+.env

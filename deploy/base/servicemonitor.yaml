@@ -1,0 +1,11 @@
+# Requires the Prometheus Operator CRDs (kube-prometheus-stack)
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: churn-inference
+  labels: {release: kube-prometheus-stack}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: churn-inference}
+  endpoints:
+    - {port: http, path: /metrics, interval: 15s}

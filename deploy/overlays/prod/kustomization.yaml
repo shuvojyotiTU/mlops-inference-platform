@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: churn-prod
+resources:
+  - namespace.yaml
+  - ../../base
+  - ../../monitoring
+images:
+  - name: churn-inference
+    newName: REPLACE_ACR.azurecr.io/churn-inference
+    newTag: "latest"
+patches:
+  - target: {kind: HorizontalPodAutoscaler, name: churn-inference}
+    patch: |-
+      - {op: replace, path: /spec/minReplicas, value: 3}
+      - {op: replace, path: /spec/maxReplicas, value: 12}
+  - target: {kind: Deployment, name: churn-inference}
+    patch: |-
+      - {op: replace, path: /spec/replicas, value: 3}
